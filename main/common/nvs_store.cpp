@@ -106,7 +106,9 @@ void NvsStore::setLastSuccessComm(CommType t) {
 }
 
 SimApnProfile NvsStore::getLastSimApn(SimApnProfile def) {
-  return static_cast<SimApnProfile>(get_u8(KEY_LAST_SIM_APN, static_cast<uint8_t>(def)));
+  uint8_t raw = get_u8(KEY_LAST_SIM_APN, static_cast<uint8_t>(def));
+  if (raw > static_cast<uint8_t>(SimApnProfile::Itel)) return def;
+  return static_cast<SimApnProfile>(raw);
 }
 void NvsStore::setLastSimApn(SimApnProfile profile) {
   set_u8(KEY_LAST_SIM_APN, static_cast<uint8_t>(profile));

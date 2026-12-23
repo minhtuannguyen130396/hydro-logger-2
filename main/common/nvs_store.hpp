@@ -2,7 +2,7 @@
 #include <cstdint>
 
 enum class CommType   : uint8_t { Sim4G=0, Dcom=1 };
-enum class SimApnProfile : uint8_t { Viettel=0, Vinaphone=1 };
+enum class SimApnProfile : uint8_t { Viettel=0, Vinaphone=1, Itel=2 };
 
 class NvsStore {
 public:
