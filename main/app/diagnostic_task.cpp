@@ -1,3 +1,4 @@
+#include <atomic>
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -74,15 +75,24 @@ static void test_sensor() {
 // ============================================================
 
 static constexpr uint32_t kConnDiagTimeoutMs = 60000;
+static constexpr uint32_t kConnDiagMaxWaitMs =
+    kConnDiagTimeoutMs + cfg::kSimBootDelayMs + cfg::kSimAtHandshakeTimeoutMs + 8000;
 
-#define CONN_BIT_DCOM  (1 << 0)
-#define CONN_BIT_SIM   (1 << 1)
-#define CONN_BIT_ALL   (CONN_BIT_DCOM | CONN_BIT_SIM)
+#define CONN_BIT_DCOM      (1 << 0)
+#define CONN_BIT_SIM       (1 << 1)
+#define CONN_BIT_ALL       (CONN_BIT_DCOM | CONN_BIT_SIM)
+#define CONN_BIT_DCOM_DONE (1 << 2)
+#define CONN_BIT_SIM_DONE  (1 << 3)
+#define CONN_BIT_ALL_DONE  (CONN_BIT_DCOM_DONE | CONN_BIT_SIM_DONE)
+
+static EventGroupHandle_t s_conn_eg = nullptr;
+static std::atomic<bool> s_sim_discarded{false};
 
 struct ConnTaskParam {
   ICommModule* module;
   EventGroupHandle_t event;
   EventBits_t bit;
+  EventBits_t done_bit;
   bool power_ok;
   bool internet_ok;
 };
@@ -93,17 +103,20 @@ static void conn_module_task(void* arg) {
 
   p->power_ok = p->module->powerOn(log);
   if (!p->power_ok) {
+    xEventGroupSetBits(p->event, p->done_bit);
     vTaskDelete(nullptr);
     return;
   }
 
   p->internet_ok = p->module->checkInternet(kConnDiagTimeoutMs, log);
-  if (!p->internet_ok) {
-    p->module->powerOff(log);
-  }
-
   if (p->internet_ok) {
-    xEventGroupSetBits(p->event, p->bit);
+    xEventGroupSetBits(p->event, p->bit | p->done_bit);
+    if (p->bit == CONN_BIT_SIM && s_sim_discarded.load()) {
+      p->module->powerOff(log);
+    }
+  } else {
+    p->module->powerOff(log);
+    xEventGroupSetBits(p->event, p->done_bit);
   }
   vTaskDelete(nullptr);
 }
@@ -284,29 +297,52 @@ static DiagConnResult test_connectivity() {
   ESP_LOGI(TAG, "[Conn] testing SIM + DCOM in parallel (timeout %lu ms)...",
            (unsigned long)kConnDiagTimeoutMs);
 
-  EventGroupHandle_t eg = xEventGroupCreate();
+  if (!s_conn_eg) {
+    s_conn_eg = xEventGroupCreate();
+  }
+  xEventGroupClearBits(s_conn_eg, CONN_BIT_ALL | CONN_BIT_ALL_DONE);
+  s_sim_discarded.store(false);
 
   static ConnTaskParam dcom_param;
-  dcom_param = {&DcomModule::instance(), eg, CONN_BIT_DCOM, false, false};
+  dcom_param = {&DcomModule::instance(), s_conn_eg, CONN_BIT_DCOM, CONN_BIT_DCOM_DONE, false, false};
 
   static ConnTaskParam sim_param;
-  sim_param = {&Sim4GModule::instance(), eg, CONN_BIT_SIM, false, false};
+  sim_param = {&Sim4GModule::instance(), s_conn_eg, CONN_BIT_SIM, CONN_BIT_SIM_DONE, false, false};
 
   xTaskCreate(&conn_module_task, "diag_dcom", 4096, &dcom_param, 7, nullptr);
   xTaskCreate(&conn_module_task, "diag_sim",  4096, &sim_param,  7, nullptr);
 
-  // Wait until ANY module succeeds
-  EventBits_t bits = xEventGroupWaitBits(
-      eg, CONN_BIT_ALL, pdFALSE, pdFALSE, pdMS_TO_TICKS(kConnDiagTimeoutMs));
-
-  // Grace period for the other module
-  if ((bits & CONN_BIT_ALL) != 0 && (bits & CONN_BIT_ALL) != CONN_BIT_ALL) {
-    ESP_LOGI(TAG, "[Conn] one ready, waiting 3s grace ...");
-    bits |= xEventGroupWaitBits(
-        eg, CONN_BIT_ALL, pdFALSE, pdTRUE, pdMS_TO_TICKS(3000));
+  // Wait until ANY module succeeds OR both tasks finish (bounded by kConnDiagMaxWaitMs
+  // so SIM powerOn + 60s checkInternet can finish and report full diagnostic details).
+  const TickType_t wait_deadline = xTaskGetTickCount() + pdMS_TO_TICKS(kConnDiagMaxWaitMs);
+  EventBits_t bits = 0;
+  while (true) {
+    TickType_t now = xTaskGetTickCount();
+    int32_t rem = static_cast<int32_t>(wait_deadline - now);
+    if (rem <= 0) break;
+    bits = xEventGroupWaitBits(
+        s_conn_eg, CONN_BIT_ALL | CONN_BIT_ALL_DONE, pdFALSE, pdFALSE, static_cast<TickType_t>(rem));
+    if ((bits & CONN_BIT_ALL) != 0 || (bits & CONN_BIT_ALL_DONE) == CONN_BIT_ALL_DONE) {
+      break;
+    }
   }
 
-  vEventGroupDelete(eg);
+  // Grace period for the other module if one succeeded and the other is still running
+  if ((bits & CONN_BIT_ALL) != 0 &&
+      (bits & CONN_BIT_ALL) != CONN_BIT_ALL &&
+      (bits & CONN_BIT_ALL_DONE) != CONN_BIT_ALL_DONE) {
+    ESP_LOGI(TAG, "[Conn] one ready, waiting 3s grace ...");
+    bits |= xEventGroupWaitBits(
+        s_conn_eg, CONN_BIT_ALL, pdFALSE, pdTRUE, pdMS_TO_TICKS(3000));
+  }
+
+  // If DCOM won or neither succeeded, ensure a late-finishing SIM task powers off cleanly.
+  if ((bits & CONN_BIT_DCOM) != 0) {
+    s_sim_discarded.store(true);
+    bits = xEventGroupGetBits(s_conn_eg);
+  } else if ((bits & CONN_BIT_SIM) == 0) {
+    s_sim_discarded.store(true);
+  }
 
   bool dcom_ok = (bits & CONN_BIT_DCOM) != 0;
   bool sim_ok  = (bits & CONN_BIT_SIM) != 0;
