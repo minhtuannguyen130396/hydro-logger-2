@@ -95,7 +95,7 @@ static constexpr uint32_t kDiagCycleIntervalMs = 30000;   // 30s between cycles
 static constexpr bool kOtaEnabled            = true;
 static constexpr int kOtaMaxAttempts         = 3;   // max full download retries
 static constexpr uint32_t kOtaHttpTimeoutMs  = 15000;
-static constexpr const char* kCurrentFwVersion = "ver1.1.16"; // must match server fw_version exactly
+static constexpr const char* kCurrentFwVersion = "ver1.1.17"; // must match server fw_version exactly
 
 // OTA over SIM (4G modem). The firmware image is fetched in small HTTP Range
 // windows: each window is its own GET (AT+HTTPACTION) carrying a
@@ -114,8 +114,8 @@ static constexpr uint32_t kOtaSimTotalTimeoutMs = 900000; // hard cap per downlo
 static constexpr const char* kFirmwareVersionUrl = "http://test.example.com/fw/version.json";
 static constexpr const char* kFirmwareBinUrl     = "http://test.example.com/fw/firmware.bin";
 #else
-static constexpr const char* kFirmwareVersionUrl = "http://donuoctrieuduong.xyz/hydro-logger-api/ota/ap-luc/version";
-static constexpr const char* kFirmwareBinUrl     = "http://donuoctrieuduong.xyz/hydro-logger-api/ota/ap-luc/firmware.bin";
+static constexpr const char* kFirmwareVersionUrl = "http://donuoctrieuduong.xyz/hydro-logger-api/ota/laser/version";
+static constexpr const char* kFirmwareBinUrl     = "http://donuoctrieuduong.xyz/hydro-logger-api/ota/laser/firmware.bin";
 #endif
 
 // Set true once kFirmwareVersionUrl / kFirmwareBinUrl point at a real host.
