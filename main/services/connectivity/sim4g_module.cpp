@@ -126,9 +126,60 @@ constexpr MccMncEntry kVnCarriers[] = {
     {"45204", "Viettel",   SimApnProfile::Viettel},
     {"45206", "Viettel",   SimApnProfile::Viettel},    // Viettel alternate MNC
     {"45202", "VinaPhone", SimApnProfile::Vinaphone},
-    {"45201", "MobiFone",  SimApnProfile::Vinaphone},  // MobiFone → use VinaPhone APN as closest match
+    {"45201", "MobiFone",  SimApnProfile::Vinaphone},  // MobiFone -> use VinaPhone APN as closest match
+    {"45208", "iTel",      SimApnProfile::Itel},       // iTel (MVNO on VNPT/VinaPhone)
 };
 constexpr int kVnCarrierCount = sizeof(kVnCarriers) / sizeof(kVnCarriers[0]);
+
+// Extract standalone IMSI (5..20 consecutive digits on its own line) from AT+CIMI output.
+bool extractImsi(const std::string& raw, std::string& imsiOut) {
+  size_t i = 0;
+  while (i < raw.size()) {
+    while (i < raw.size() && (raw[i] == '\r' || raw[i] == '\n' || raw[i] == ' ' || raw[i] == '\t')) {
+      ++i;
+    }
+    size_t start = i;
+    while (i < raw.size() && raw[i] != '\r' && raw[i] != '\n') {
+      ++i;
+    }
+    size_t end = i;
+    while (end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t')) {
+      --end;
+    }
+    size_t len = end - start;
+    if (len >= 5 && len <= 20) {
+      bool allDigits = true;
+      for (size_t k = start; k < end; ++k) {
+        if (!std::isdigit((unsigned char)raw[k])) {
+          allDigits = false;
+          break;
+        }
+      }
+      if (allDigits) {
+        imsiOut = raw.substr(start, len);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Extract concise operator name/code from AT+COPS? output for diagnostics.
+void parseCopsSummary(const std::string& copsResp, char* out, size_t outSize) {
+  if (!out || outSize == 0) return;
+  size_t q1 = copsResp.find('"');
+  size_t q2 = (q1 != std::string::npos) ? copsResp.find('"', q1 + 1) : std::string::npos;
+  if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
+    std::string oper = copsResp.substr(q1 + 1, q2 - q1 - 1);
+    std::snprintf(out, outSize, "%s", oper.c_str());
+    return;
+  }
+  if (copsResp.find("+COPS:") != std::string::npos) {
+    std::snprintf(out, outSize, "none");
+    return;
+  }
+  std::snprintf(out, outSize, "unknown");
+}
 
 } // namespace
 
@@ -136,13 +187,28 @@ constexpr int kVnCarrierCount = sizeof(kVnCarriers) / sizeof(kVnCarriers[0]);
 // APN helpers
 // ============================================================
 const char* Sim4GModule::apnName(SimApnProfile p) const {
-  return (p == SimApnProfile::Viettel) ? "Viettel" : "VinaPhone";
+  switch (p) {
+    case SimApnProfile::Viettel:   return "Viettel";
+    case SimApnProfile::Vinaphone: return "VinaPhone";
+    case SimApnProfile::Itel:      return "iTel";
+    default:                       return "VinaPhone";
+  }
 }
 const char* Sim4GModule::apnString(SimApnProfile p) const {
-  return (p == SimApnProfile::Viettel) ? cfg::kSimApnViettel : cfg::kSimApnVinaphone;
+  switch (p) {
+    case SimApnProfile::Viettel:   return cfg::kSimApnViettel;
+    case SimApnProfile::Vinaphone: return cfg::kSimApnVinaphone;
+    case SimApnProfile::Itel:      return cfg::kSimApnItel;
+    default:                       return cfg::kSimApnVinaphone;
+  }
 }
 SimApnProfile Sim4GModule::otherApn(SimApnProfile p) const {
-  return (p == SimApnProfile::Viettel) ? SimApnProfile::Vinaphone : SimApnProfile::Viettel;
+  switch (p) {
+    case SimApnProfile::Viettel:   return SimApnProfile::Vinaphone;
+    case SimApnProfile::Vinaphone: return SimApnProfile::Viettel;
+    case SimApnProfile::Itel:      return SimApnProfile::Vinaphone;
+    default:                       return SimApnProfile::Viettel;
+  }
 }
 
 // Try matching a 5-digit MCC/MNC string against the Vietnam carrier table.
@@ -181,74 +247,94 @@ static bool parseCopsMccMnc(const std::string& copsResponse, std::string& mccmnc
 
 // Detect SIM carrier via AT+CIMI (IMSI), fallback to AT+COPS? (numeric MCC/MNC).
 // Returns the matching SimApnProfile, or the NVS-saved default on failure.
-SimApnProfile Sim4GModule::detectCarrier(LogBuffer& log) {
+SimApnProfile Sim4GModule::detectCarrier(TickType_t deadline, LogBuffer& log, bool* detected) {
+  if (detected) *detected = false;
   const SimApnProfile fallback = NvsStore::getLastSimApn();
   ESP_LOGI(TAG, "[CARRIER] detecting carrier (fallback=%s) ...", apnName(fallback));
   log.appendf("[SIM] carrier detect start (fallback=%s)\n", apnName(fallback));
 
-  SimApnProfile detected = fallback;
+  SimApnProfile result = fallback;
   const char* carrierName = nullptr;
 
   // ---- Method 1: AT+CIMI (IMSI) ----
-  std::string imsiLine;
-  UartDrv::flushSim();
-  log.appendf("[SIM] AT>AT+CIMI\n");
-  if (UartDrv::writeLineSim("AT+CIMI")) {
-    uint32_t start = (uint32_t)xTaskGetTickCount();
-    bool found_imsi = false;
-    while (pdTICKS_TO_MS(xTaskGetTickCount() - start) < 3000) {
-      std::string line = UartDrv::readLineSim(300);
-      if (line.empty()) continue;
-      log.appendf("[SIM] <%s\n", line.c_str());
+  for (int attempt = 0; attempt < 2 && msRemaining(deadline) > 0; ++attempt) {
+    uint32_t cimiTmo = clampTimeout(deadline, 3000);
+    if (cimiTmo == 0) break;
 
-      // IMSI is a pure digit string (15 digits typically)
-      if (!found_imsi && line.size() >= 5 && std::isdigit((unsigned char)line[0])) {
-        imsiLine = line;
-        found_imsi = true;
-      }
-      if (line.find("OK") != std::string::npos) break;
-      if (isAtError(line)) break;
-    }
+    std::string rawCimi;
+    bool hadError = false;
+    UartDrv::flushSim();
+    log.appendf("[SIM] AT>AT+CIMI\n");
+    if (UartDrv::writeLineSim("AT+CIMI")) {
+      uint32_t start = (uint32_t)xTaskGetTickCount();
+      while (pdTICKS_TO_MS(xTaskGetTickCount() - start) < cimiTmo) {
+        std::string chunk = UartDrv::readLineSim(300);
+        if (chunk.empty()) continue;
+        log.appendf("[SIM] <%s\n", chunk.c_str());
+        rawCimi += chunk;
 
-    if (found_imsi && imsiLine.size() >= 5) {
-      log.appendf("[SIM] IMSI: %s\n", imsiLine.c_str());
-      if (matchMccMnc(imsiLine.c_str(), detected, carrierName)) {
-        if (carrierName) {
-          std::strncpy(carrier_str_, carrierName, sizeof(carrier_str_) - 1);
-          carrier_str_[sizeof(carrier_str_) - 1] = '\0';
+        if (chunk.find("OK") != std::string::npos) break;
+        if (isAtError(chunk)) {
+          hadError = true;
+          break;
         }
-        ESP_LOGI(TAG, "[CARRIER] carrier=%s APN=%s (via CIMI)", carrierName, apnString(detected));
-        log.appendf("[SIM] carrier=%s (via CIMI) -> APN=%s (%s)\n",
-                    carrierName, apnName(detected), apnString(detected));
-        return detected;
       }
-    } else {
-      log.appendf("[SIM] CIMI: no IMSI returned\n");
+
+      std::string imsiLine;
+      if (extractImsi(rawCimi, imsiLine)) {
+        std::strncpy(mccmnc_str_, imsiLine.c_str(), 5);
+        mccmnc_str_[5] = '\0';
+        log.appendf("[SIM] IMSI: %s\n", imsiLine.c_str());
+        if (matchMccMnc(imsiLine.c_str(), result, carrierName)) {
+          if (carrierName) {
+            std::strncpy(carrier_str_, carrierName, sizeof(carrier_str_) - 1);
+            carrier_str_[sizeof(carrier_str_) - 1] = '\0';
+          }
+          if (detected) *detected = true;
+          ESP_LOGI(TAG, "[CARRIER] carrier=%s (%s) APN=%s (via CIMI)",
+                   carrierName, mccmnc_str_, apnString(result));
+          log.appendf("[SIM] carrier=%s (%s) -> APN=%s (%s)\n",
+                      carrierName, mccmnc_str_, apnName(result), apnString(result));
+          return result;
+        }
+        ESP_LOGW(TAG, "[CARRIER] unknown IMSI prefix %s", mccmnc_str_);
+        break;  // got a valid IMSI, no need to retry CIMI
+      } else {
+        log.appendf("[SIM] CIMI: no IMSI returned\n");
+      }
     }
+    if (!hadError) break;
+    uint32_t rem = msRemaining(deadline);
+    if (rem > 0) vTaskDelay(pdMS_TO_TICKS(std::min<uint32_t>(300, rem)));
   }
 
   // ---- Method 2: AT+COPS? (numeric format) ----
+  uint32_t copsTmo = clampTimeout(deadline, 3000);
   std::string copsLine;
-  if (sendAtExpect("AT+COPS?", "+COPS:", 3000, log, &copsLine)) {
+  if (copsTmo > 0 && sendAtExpect("AT+COPS?", "+COPS:", copsTmo, log, &copsLine)) {
     log.appendf("[SIM] COPS: %s\n", copsLine.c_str());
 
     std::string mccmnc;
     if (parseCopsMccMnc(copsLine, mccmnc)) {
+      std::strncpy(mccmnc_str_, mccmnc.c_str(), 5);
+      mccmnc_str_[5] = '\0';
       log.appendf("[SIM] COPS MCC/MNC: %s\n", mccmnc.c_str());
-      if (matchMccMnc(mccmnc.c_str(), detected, carrierName)) {
+      if (matchMccMnc(mccmnc.c_str(), result, carrierName)) {
         if (carrierName) {
           std::strncpy(carrier_str_, carrierName, sizeof(carrier_str_) - 1);
           carrier_str_[sizeof(carrier_str_) - 1] = '\0';
         }
-        ESP_LOGI(TAG, "[CARRIER] carrier=%s APN=%s (via COPS)", carrierName, apnString(detected));
-        log.appendf("[SIM] carrier=%s (via COPS) -> APN=%s (%s)\n",
-                    carrierName, apnName(detected), apnString(detected));
-        return detected;
+        if (detected) *detected = true;
+        ESP_LOGI(TAG, "[CARRIER] carrier=%s (%s) APN=%s (via COPS)",
+                 carrierName, mccmnc_str_, apnString(result));
+        log.appendf("[SIM] carrier=%s (%s) -> APN=%s (%s)\n",
+                    carrierName, mccmnc_str_, apnName(result), apnString(result));
+        return result;
       }
     }
   }
 
-  // ---- Both methods failed → use NVS fallback ----
+  // ---- Both methods failed -> use NVS fallback ----
   ESP_LOGW(TAG, "[CARRIER] detect FAIL, fallback=%s", apnName(fallback));
   log.appendf("[SIM] carrier detect FAIL, fallback=%s\n", apnName(fallback));
   return fallback;
@@ -399,40 +485,115 @@ bool Sim4GModule::configureLteMode(LogBuffer& log) {
 // PHASE 3 — Network readiness (deadline-based)
 // ============================================================
 
-// --- 3a: SIM card ready ---
+// --- 3a: SIM card ready (poll AT+CPIN? with retry for slow SIM init) ---
 bool Sim4GModule::checkSimReady(TickType_t deadline, LogBuffer& log) {
   ESP_LOGI(TAG, "[P3:SIM_READY] checking SIM card ...");
   log.appendf("[SIM] phase: SIM_READY\n");
 
-  uint32_t tmo = clampTimeout(deadline, 5000);
-  if (tmo == 0) {
+  const uint32_t cpinBudgetMs = std::min(msRemaining(deadline), cfg::kSimCpinTimeoutMs);
+  if (cpinBudgetMs == 0) {
     ESP_LOGW(TAG, "[P3:SIM_READY] FAIL: no time remaining");
     std::snprintf(status_detail_, sizeof(status_detail_), "SIM: ERROR - Het thoi gian kiem tra SIM (Timeout)");
     return false;
   }
 
-  std::string matched;
-  if (!sendAtExpect("AT+CPIN?", "READY", tmo, log, &matched)) {
-    ESP_LOGE(TAG, "[P3:SIM_READY] FAIL: SIM not ready or not inserted");
-    log.appendf("[SIM] FAIL at phase SIM_READY\n");
-    if (matched.find("SIM PIN") != std::string::npos || matched.find("SIM PUK") != std::string::npos) {
-      std::snprintf(status_detail_, sizeof(status_detail_), "SIM: ERROR - The SIM bi khoa PIN hoac PUK");
-    } else {
-      std::snprintf(status_detail_, sizeof(status_detail_), "SIM: ERROR - Giao tiep OK nhung khong nhan the SIM (Chua cam the SIM / CPIN error)");
+  const TickType_t cpinDeadline = xTaskGetTickCount() + pdMS_TO_TICKS(cpinBudgetMs);
+  int attempts = 0;
+
+  while (msRemaining(cpinDeadline) > 0) {
+    uint32_t tmo = clampTimeout(cpinDeadline, 2500);
+    if (tmo == 0) break;
+    ++attempts;
+
+    std::string matched;
+    if (sendAtExpect("AT+CPIN?", "+CPIN:", tmo, log, &matched)) {
+      if (matched.find("READY") == std::string::npos &&
+          matched.find("PIN") == std::string::npos &&
+          matched.find("PUK") == std::string::npos) {
+        std::string tail = UartDrv::readLineSim(100);
+        if (!tail.empty()) {
+          log.appendf("[SIM] <%s\n", tail.c_str());
+          matched += tail;
+        }
+      }
+
+      if (matched.find("READY") != std::string::npos) {
+        ESP_LOGI(TAG, "[P3:SIM_READY] OK (attempt %d)", attempts);
+        return true;
+      }
+
+      if (matched.find("SIM PIN") != std::string::npos ||
+          matched.find("SIM PUK") != std::string::npos) {
+        ESP_LOGE(TAG, "[P3:SIM_READY] FAIL: SIM locked (%s)", matched.c_str());
+        log.appendf("[SIM] FAIL at phase SIM_READY: PIN/PUK locked\n");
+        std::snprintf(status_detail_, sizeof(status_detail_),
+                      "SIM: ERROR - The SIM bi khoa PIN hoac PUK");
+        return false;
+      }
     }
-    return false;
+
+    uint32_t rem = msRemaining(cpinDeadline);
+    if (rem == 0) break;
+    vTaskDelay(pdMS_TO_TICKS(std::min(rem, cfg::kSimCpinRetryDelayMs)));
   }
 
-  ESP_LOGI(TAG, "[P3:SIM_READY] OK");
-  return true;
+  ESP_LOGE(TAG, "[P3:SIM_READY] FAIL after %d attempt(s): SIM not ready or not inserted", attempts);
+  log.appendf("[SIM] FAIL at phase SIM_READY (%d tries)\n", attempts);
+  std::snprintf(status_detail_, sizeof(status_detail_),
+                "SIM: ERROR - Giao tiep OK nhung khong nhan the SIM (Chua cam the SIM / CPIN error)");
+  return false;
 }
 
-// --- 3b: LTE registration (poll CEREG) ---
+// --- Refresh RF stack (AT+CFUN=0 -> AT+CFUN=1, fallback AT+CGATT=0 -> AT+COPS=0) ---
+bool Sim4GModule::resetRadioStack(TickType_t deadline, LogBuffer& log) {
+  if (msRemaining(deadline) < 3000) return false;
+
+  ESP_LOGI(TAG, "[P3:RF] resetting radio stack (CFUN=0 -> CFUN=1)");
+  log.appendf("[SIM] RF reset CFUN=0->1\n");
+
+  if (sendAtOk("AT+CFUN=0", clampTimeout(deadline, 5000), log)) {
+    uint32_t rem = msRemaining(deadline);
+    if (rem > 0) vTaskDelay(pdMS_TO_TICKS(std::min<uint32_t>(500, rem)));
+
+    bool cfun1 = (msRemaining(deadline) > 0) &&
+                 sendAtOk("AT+CFUN=1", clampTimeout(deadline, 5000), log);
+    rem = msRemaining(deadline);
+    if (rem > 0) vTaskDelay(pdMS_TO_TICKS(std::min<uint32_t>(1000, rem)));
+    return cfun1;
+  }
+
+  ESP_LOGW(TAG, "[P3:RF] CFUN=0 failed, fallback CGATT=0 + COPS=0");
+  log.appendf("[SIM] RF reset fallback CGATT=0+COPS=0\n");
+  if (msRemaining(deadline) > 0) sendAtOk("AT+CGATT=0", clampTimeout(deadline, 3000), log);
+  if (msRemaining(deadline) > 0) sendAtOk("AT+COPS=0", clampTimeout(deadline, 8000), log);
+  return false;
+}
+
+void Sim4GModule::readRegDiagnostics(LogBuffer& log, int& outRssi, char* outOper, size_t outOperSize) {
+  outRssi = -1;
+  std::string csqLine;
+  if (sendAtExpect("AT+CSQ", "+CSQ:", 1500, log, &csqLine) &&
+      parseCsqRssi(csqLine, outRssi)) {
+    rssi_ = outRssi;
+  }
+
+  std::snprintf(outOper, outOperSize, "unknown");
+  std::string copsLine;
+  if (sendAtExpect("AT+COPS?", "+COPS:", 1500, log, &copsLine)) {
+    parseCopsSummary(copsLine, outOper, outOperSize);
+  }
+}
+
+// --- 3b: LTE registration (poll CEREG with active recovery & fail diagnostics) ---
 bool Sim4GModule::waitLteRegistration(TickType_t deadline, LogBuffer& log) {
   ESP_LOGI(TAG, "[P3:LTE_REG] waiting for network registration ...");
   log.appendf("[SIM] phase: LTE_REGISTER\n");
 
   int last_stat = -1;
+  int stat0_streak = 0;
+  bool cops_sent = false;
+  bool rf_reset_sent = false;
+
   while (msRemaining(deadline) > 0) {
     std::string matched;
     uint32_t tmo = clampTimeout(deadline, 3000);
@@ -462,20 +623,64 @@ bool Sim4GModule::waitLteRegistration(TickType_t deadline, LogBuffer& log) {
         if (stat == 3) {
           ESP_LOGE(TAG, "[P3:LTE_REG] DENIED");
           log.appendf("[SIM] FAIL at phase LTE_REGISTER: denied\n");
+          int diagRssi = -1;
+          char operStr[32];
+          readRegDiagnostics(log, diagRssi, operStr, sizeof(operStr));
           std::snprintf(status_detail_, sizeof(status_detail_),
-                        "SIM: ERROR - Dang ky mang bi tu choi (CEREG registration denied)");
+                        "SIM: ERROR - Dang ky mang bi tu choi (CEREG denied, CSQ=%d, oper=%s, sim=%s%s%s)",
+                        diagRssi, operStr,
+                        carrier_str_[0] ? carrier_str_ : "Unknown",
+                        mccmnc_str_[0] ? "/" : "",
+                        mccmnc_str_[0] ? mccmnc_str_ : "");
           return false;
+        }
+
+        if (stat == 0) {
+          ++stat0_streak;
+          if (stat0_streak >= 3 && !cops_sent) {
+            ESP_LOGW(TAG, "[P3:LTE_REG] CEREG stat=0 x%d -> sending AT+COPS=0", stat0_streak);
+            log.appendf("[SIM] CEREG stat=0 x%d -> AT+COPS=0\n", stat0_streak);
+            sendAtOk("AT+COPS=0", clampTimeout(deadline, 8000), log);
+            cops_sent = true;
+            stat0_streak = 0;
+          } else if (stat0_streak >= 3 && cops_sent && !rf_reset_sent &&
+                     msRemaining(deadline) > 10000) {
+            ESP_LOGW(TAG, "[P3:LTE_REG] CEREG still stat=0 after COPS=0 -> RF reset");
+            log.appendf("[SIM] CEREG still stat=0 -> RF reset\n");
+            resetRadioStack(deadline, log);
+            rf_reset_sent = true;
+            stat0_streak = 0;
+          }
+        } else {
+          // stat == 2 (searching) or other transient state -> do not interrupt
+          stat0_streak = 0;
         }
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(cfg::kSimRegPollIntervalMs));
+
+    uint32_t rem = msRemaining(deadline);
+    if (rem == 0) break;
+    vTaskDelay(pdMS_TO_TICKS(std::min(rem, cfg::kSimRegPollIntervalMs)));
   }
 
-  ESP_LOGW(TAG, "[P3:LTE_REG] FAIL: timeout waiting for registration");
-  log.appendf("[SIM] FAIL at phase LTE_REGISTER: timeout\n");
+  // Gather RF/operator diagnostics after timeout (short fixed timeouts since deadline is 0)
+  int diagRssi = -1;
+  char operStr[32];
+  readRegDiagnostics(log, diagRssi, operStr, sizeof(operStr));
+
+  ESP_LOGW(TAG, "[P3:LTE_REG] FAIL: timeout (stat=%d, CSQ=%d, oper=%s, sim=%s/%s)",
+           last_stat, diagRssi, operStr,
+           carrier_str_[0] ? carrier_str_ : "Unknown",
+           mccmnc_str_[0] ? mccmnc_str_ : "-");
+  log.appendf("[SIM] FAIL at phase LTE_REGISTER: timeout CSQ=%d oper=%s\n",
+              diagRssi, operStr);
   std::snprintf(status_detail_, sizeof(status_detail_),
-                "SIM: ERROR - Nhan the SIM nhung khong dang ky duoc mang LTE (CEREG timeout, stat=%d: %s)",
-                last_stat, regStatStr(last_stat));
+                "SIM: ERROR - Nhan the SIM nhung khong dang ky duoc mang LTE "
+                "(CEREG timeout, stat=%d: %s, CSQ=%d, oper=%s, sim=%s%s%s)",
+                last_stat, regStatStr(last_stat), diagRssi, operStr,
+                carrier_str_[0] ? carrier_str_ : "Unknown",
+                mccmnc_str_[0] ? "/" : "",
+                mccmnc_str_[0] ? mccmnc_str_ : "");
   return false;
 }
 
@@ -509,7 +714,7 @@ bool Sim4GModule::attachAndActivateData(TickType_t deadline, LogBuffer& log) {
   log.appendf("[SIM] phase: ATTACH+PDP\n");
 
   // Request PS attach
-  sendAtOk("AT+CGATT=1", clampTimeout(deadline, 5000), log);
+  sendAtOk("AT+CGATT=1", clampTimeout(deadline, 8000), log);
 
   // Poll AT+CGATT? until attached
   bool attached = false;
@@ -593,12 +798,13 @@ bool Sim4GModule::verifyDataReady(TickType_t deadline, LogBuffer& log) {
 
 // --- tryApnConnect: APN config + attach + verify (one attempt) ---
 bool Sim4GModule::tryApnConnect(SimApnProfile profile,
-                                 TickType_t deadline, LogBuffer& log) {
+                                 TickType_t deadline, LogBuffer& log,
+                                 bool skipConfig) {
   if (msRemaining(deadline) == 0) return false;
 
-  if (!configureApnPhase(profile, deadline, log)) return false;
-  if (!attachAndActivateData(deadline, log))      return false;
-  if (!verifyDataReady(deadline, log))             return false;
+  if (!skipConfig && !configureApnPhase(profile, deadline, log)) return false;
+  if (!attachAndActivateData(deadline, log))                     return false;
+  if (!verifyDataReady(deadline, log))                            return false;
 
   return true;
 }
@@ -607,6 +813,11 @@ bool Sim4GModule::tryApnConnect(SimApnProfile profile,
 bool Sim4GModule::checkInternet(uint32_t timeoutMs, LogBuffer& log) {
   const uint32_t budget = std::min(timeoutMs, cfg::kSimNetworkTimeoutMs);
   const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(budget);
+
+  ip_str_[0] = '\0';
+  carrier_str_[0] = '\0';
+  mccmnc_str_[0] = '\0';
+  rssi_ = 99;
 
   ESP_LOGI(TAG, "=== checkInternet START (budget %lu ms) ===", (unsigned long)budget);
   log.appendf("[SIM] checkInternet budget=%lums\n", (unsigned long)budget);
@@ -618,18 +829,47 @@ bool Sim4GModule::checkInternet(uint32_t timeoutMs, LogBuffer& log) {
     return false;
   }
 
-  // Phase 3a: SIM ready
+  // Phase 3a: SIM ready (with retries for slow SIM startup)
   if (!checkSimReady(deadline, log)) return false;
 
-  // Phase 3b: LTE registration
+  // Phase 3b: Detect carrier via IMSI & pre-configure CID=1 BEFORE LTE registration
+  // so Default EPS Bearer uses the current SIM's APN during LTE Attach.
+  const SimApnProfile prevApn = NvsStore::getLastSimApn();
+  bool carrierDetected = false;
+  SimApnProfile first  = detectCarrier(deadline, log, &carrierDetected);
+  SimApnProfile second = otherApn(first);
+
+  ESP_LOGI(TAG, "[P3] primary APN=%s (prev=%s, fallback=%s)",
+           apnName(first), apnName(prevApn), apnName(second));
+  log.appendf("[SIM] primary=%s prev=%s\n", apnName(first), apnName(prevApn));
+
+  bool apnPreConfigured = configureApnPhase(first, deadline, log);
+  if (carrierDetected && first != prevApn) {
+    ESP_LOGI(TAG, "[P3] APN changed (%s -> %s), refreshing radio stack",
+             apnName(prevApn), apnName(first));
+    log.appendf("[SIM] APN changed %s->%s, refresh RF\n",
+                apnName(prevApn), apnName(first));
+    resetRadioStack(deadline, log);
+    if (!apnPreConfigured && msRemaining(deadline) > 0) {
+      apnPreConfigured = configureApnPhase(first, deadline, log);
+    }
+  }
+
+  // Phase 3c: LTE registration
   if (!waitLteRegistration(deadline, log)) return false;
 
-  // Auto-detect carrier from SIM IMSI → select primary APN
-  const SimApnProfile first  = detectCarrier(log);
-  const SimApnProfile second = otherApn(first);
+  // If pre-registration carrier detection fell back to NVS, retry once now that COPS? may be populated
+  if (!carrierDetected && msRemaining(deadline) > 0) {
+    bool postDetected = false;
+    SimApnProfile postProfile = detectCarrier(deadline, log, &postDetected);
+    if (postDetected && postProfile != first) {
+      first = postProfile;
+      second = otherApn(first);
+      apnPreConfigured = false;
+    }
+  }
 
-  ESP_LOGI(TAG, "[P3] primary APN=%s (fallback=%s)", apnName(first), apnName(second));
-  if (tryApnConnect(first, deadline, log)) {
+  if (tryApnConnect(first, deadline, log, /*skipConfig=*/apnPreConfigured)) {
     active_apn_ = first;
     NvsStore::setLastSimApn(active_apn_);
     ESP_LOGI(TAG, "=== checkInternet OK (APN=%s, %lu ms remaining) ===",
@@ -643,12 +883,13 @@ bool Sim4GModule::checkInternet(uint32_t timeoutMs, LogBuffer& log) {
     return true;
   }
 
-  // Cleanup PDP before fallback
+  // Cleanup PDP + detach PS cleanly before fallback APN
   ESP_LOGW(TAG, "[P3] APN %s FAIL -> fallback to %s", apnName(first), apnName(second));
   log.appendf("[SIM] APN %s FAIL -> fallback %s\n", apnName(first), apnName(second));
   sendAtOk("AT+CGACT=0,1", clampTimeout(deadline, 2000), log);
+  sendAtOk("AT+CGATT=0", clampTimeout(deadline, 3000), log);
 
-  if (msRemaining(deadline) > 0 && tryApnConnect(second, deadline, log)) {
+  if (msRemaining(deadline) > 0 && tryApnConnect(second, deadline, log, /*skipConfig=*/false)) {
     active_apn_ = second;
     NvsStore::setLastSimApn(active_apn_);
     ESP_LOGI(TAG, "=== checkInternet OK (APN=%s, %lu ms remaining) ===",

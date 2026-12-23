@@ -38,10 +38,13 @@ private:
   // Phase 2: LTE mode configuration
   bool configureLteMode(LogBuffer& log);
 
-  // Phase 3: Network readiness (deadline-based, 40s total)
+  // Phase 3: Network readiness (deadline-based, 60s total)
   bool checkSimReady(TickType_t deadline, LogBuffer& log);
   bool waitLteRegistration(TickType_t deadline, LogBuffer& log);
-  bool tryApnConnect(SimApnProfile profile, TickType_t deadline, LogBuffer& log);
+  void readRegDiagnostics(LogBuffer& log, int& outRssi, char* outOper, size_t outOperSize);
+  bool resetRadioStack(TickType_t deadline, LogBuffer& log);
+  bool tryApnConnect(SimApnProfile profile, TickType_t deadline, LogBuffer& log,
+                     bool skipConfig = false);
   bool configureApnPhase(SimApnProfile profile, TickType_t deadline, LogBuffer& log);
   bool attachAndActivateData(TickType_t deadline, LogBuffer& log);
   bool verifyDataReady(TickType_t deadline, LogBuffer& log);
@@ -52,7 +55,7 @@ private:
   bool httpInitAndSetBearer(const char* method, LogBuffer& log);
 
   // Carrier detection & APN helpers
-  SimApnProfile detectCarrier(LogBuffer& log);
+  SimApnProfile detectCarrier(TickType_t deadline, LogBuffer& log, bool* detected = nullptr);
   const char* apnName(SimApnProfile profile) const;
   const char* apnString(SimApnProfile profile) const;
   SimApnProfile otherApn(SimApnProfile profile) const;
@@ -61,8 +64,9 @@ private:
   bool http_inited_{false};
   SimApnProfile active_apn_{SimApnProfile::Vinaphone};
 
-  char status_detail_[192]{"SIM: Chua khoi dong"};
+  char status_detail_[256]{"SIM: Chua khoi dong"};
   char ip_str_[32]{};
   char carrier_str_[32]{};
+  char mccmnc_str_[8]{};
   int rssi_{99};
 };
